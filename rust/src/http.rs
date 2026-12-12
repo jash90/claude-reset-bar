@@ -327,6 +327,10 @@ pub fn fetch_usage_for_token(token: &str) -> Result<UsageResponse, FetchError> {
 /// Names the account by its email so several accounts stay distinguishable. Empty when the
 /// profile cannot be read.
 pub fn fetch_oauth_label(token: &str) -> String {
+    fetch_oauth_profile(token).0
+}
+
+pub fn fetch_oauth_profile(token: &str) -> (String, String) {
     #[derive(Deserialize, Default)]
     struct Profile {
         #[serde(default, deserialize_with = "lenient")]
@@ -338,12 +342,16 @@ pub fn fetch_oauth_label(token: &str) -> String {
     struct Doc {
         #[serde(default, deserialize_with = "lenient")]
         account: Profile,
+        #[serde(default)]
+        organization: serde_json::Value,
     }
     let url = format!("{ANTHROPIC_API}/api/oauth/profile");
     match get_json::<Doc>(&url, &anthropic_headers(&format!("Bearer {token}"))) {
-        Ok(doc) if !doc.account.email.is_empty() => doc.account.email,
-        Ok(doc) => doc.account.display_name,
-        Err(_) => String::new(),
+        Ok(doc) => {
+            let label = if doc.account.email.is_empty() { doc.account.display_name } else { doc.account.email };
+            (label, doc.organization["uuid"].as_str().unwrap_or_default().into())
+        }
+        Err(_) => Default::default(),
     }
 }
 
@@ -362,27 +370,86 @@ const BROWSER_HEADERS: [(&str, &str); 9] = [
 ];
 
 fn get_claude_ai<T: DeserializeOwned>(path: &str, session_key: &str) -> Result<T, FetchError> {
+    if !session_key.starts_with("sk-ant-sid") || session_key.contains(';') || session_key.chars().any(char::is_whitespace) {
+        return Err(FetchError::Other(t().session_key_invalid.into()));
+    }
     let cookie = format!("sessionKey={session_key}");
     let mut headers = BROWSER_HEADERS.to_vec();
     headers.push(("Cookie", &cookie));
     get_json(&format!("https://claude.ai/api/{path}"), &headers)
 }
 
-pub fn fetch_usage_session(account: &Account) -> Result<UsageResponse, FetchError> {
-    get_claude_ai(&format!("organizations/{}/usage", account.org_id), &account.session_key).inspect(note_unread_balance)
+fn valid_org_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-/// Finds the account's organization UUID with nothing but the session key. Every claude.ai
-/// account belongs to exactly one, and it appears nowhere in the UI.
-pub fn discover_org_id(session_key: &str) -> Result<String, FetchError> {
+/// The wallet includes grants. Never derive it from a monthly limit or add grants twice.
+pub fn prepaid_money(doc: &serde_json::Value) -> Option<Money> {
+    let money = Money::from_value(doc.get("balance")).or_else(|| {
+        let amount = doc.get("amount")?;
+        Some(Money {
+            minor: amount.as_i64().or_else(|| amount.as_str()?.parse().ok())?,
+            currency: doc["currency"].as_str()?.into(),
+            exponent: 2,
+        })
+    })?;
+    (money.currency.len() == 3 && money.currency.bytes().all(|b| b.is_ascii_alphabetic())).then_some(money)
+}
+
+pub fn fetch_login_usage(token: &str, org: &str) -> Result<UsageResponse, FetchError> {
+    let mut usage = fetch_usage_oauth(token)?;
+    if valid_org_id(org) {
+        let url = format!("{ANTHROPIC_API}/api/oauth/organizations/{org}/prepaid/credits");
+        usage.prepaid_balance = get_json(&url, &anthropic_headers(&format!("Bearer {token}")))
+            .ok().as_ref().and_then(prepaid_money);
+    }
+    Ok(usage)
+}
+
+pub fn fetch_usage_session(account: &Account) -> Result<UsageResponse, FetchError> {
+    if !valid_org_id(&account.org_id) {
+        return Err(FetchError::Other(t().org_id_needed.into()));
+    }
+    let base = format!("organizations/{}", account.org_id);
+    let mut usage: UsageResponse = get_claude_ai(&format!("{base}/usage"), &account.session_key)?;
+    usage.prepaid_balance = get_claude_ai(&format!("{base}/prepaid/credits"), &account.session_key)
+        .ok().as_ref().and_then(prepaid_money);
+    Ok(usage)
+}
+
+pub fn organizations(session_key: &str) -> Result<Vec<(String, String)>, FetchError> {
     #[derive(Deserialize)]
     struct Org {
         #[serde(default, deserialize_with = "lenient")]
         uuid: String,
+        #[serde(default, deserialize_with = "lenient")]
+        name: String,
     }
     let orgs: Vec<Org> = get_claude_ai("organizations", session_key)?;
-    match orgs.into_iter().next() {
-        Some(org) if !org.uuid.is_empty() => Ok(org.uuid),
-        _ => Err(bad_shape("no organization")),
+    if orgs.is_empty() || orgs.iter().any(|org| !valid_org_id(&org.uuid)) {
+        return Err(FetchError::Other(t().org_id_needed.into()));
     }
+    Ok(orgs.into_iter().map(|org| (org.uuid, org.name)).collect())
+}
+
+/// Membership in multiple workspaces is common. Their order conveys no preference.
+pub fn discover_org_id(session_key: &str) -> Result<String, FetchError> {
+    match organizations(session_key)?.as_slice() {
+        [(id, _)] => Ok(id.clone()),
+        _ => Err(FetchError::Other(t().org_id_needed.into())),
+    }
+}
+
+pub fn bearer_json(url: &'static str, key: &str) -> Result<serde_json::Value, FetchError> {
+    let mut response = agent().get(url)
+        .config().max_redirects(0).build()
+        .header("Authorization", format!("Bearer {key}"))
+        .header("Accept", "application/json")
+        .header("Cache-Control", "no-cache, no-store")
+        .call().map_err(network_error)?;
+    if !response.status().is_success() {
+        return Err(FetchError::Status(response.status().as_u16()));
+    }
+    let body = response.body_mut().read_to_string().map_err(bad_shape)?;
+    serde_json::from_str(&body).map_err(bad_shape)
 }

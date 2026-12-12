@@ -114,10 +114,15 @@ pub struct UsageResponse {
     // Kept raw for the same reason as cedar_ember.
     #[serde(default)]
     pub spend: Option<Value>,
+    // Older organization usage responses report minor units here.
+    #[serde(default)]
+    pub extra_usage: Option<Value>,
     // The same credits as the inference headers report them, for a token the usage
     // endpoint refuses: whether they can be spent, never how much there is.
     #[serde(skip)]
     pub header_credits: Option<Credits>,
+    #[serde(skip)]
+    pub prepaid_balance: Option<Money>,
 }
 
 /// An amount of money as the API sends it: in minor units, with the number of decimals.
@@ -135,7 +140,7 @@ impl Money {
         let v = v?;
         let v = v.get("money").filter(|m| m.is_object()).unwrap_or(v);
         Some(Money {
-            minor: v.get("amount_minor")?.as_i64()?,
+            minor: v.get("amount_minor")?.as_i64().or_else(|| v.get("amount_minor")?.as_str()?.parse().ok())?,
             currency: v.get("currency").and_then(Value::as_str).unwrap_or_default().to_string(),
             exponent: v.get("exponent").and_then(Value::as_u64).unwrap_or(2).min(6) as u32,
         })
@@ -147,13 +152,40 @@ impl Money {
 pub struct Credits {
     /// Whether usage past the plan's limits is paid from the credits right now.
     pub enabled: bool,
+    pub status_unknown: bool,
     /// Why not, in the API's words ("out_of_credits", "org_level_disabled", ...).
     pub disabled_reason: String,
-    /// What is left to spend. Only the usage endpoint reports it, and only while there is any.
+    /// An explicit balance, independent of extra-usage status and monthly caps.
     pub balance: Option<Money>,
     /// Spent this month, and the monthly cap.
     pub spent: Option<Money>,
     pub limit: Option<Money>,
+}
+
+impl Credits {
+    pub fn has_amounts(&self) -> bool {
+        self.balance.is_some() || self.spent.is_some() || self.limit.is_some()
+    }
+}
+
+/// Older extra_usage payloads report the monthly cap and spending in cents.
+/// Never manufacture a wallet balance by subtracting one from the other.
+fn legacy_credits(block: Option<&Value>) -> Option<Credits> {
+    let b = block.filter(|b| b.is_object())?;
+    let amount = |key: &str| -> Option<Money> {
+        let v = b.get(key)?;
+        let minor = v.as_i64().or_else(|| v.as_str()?.parse().ok())?;
+        Some(Money { minor, currency: b["currency"].as_str().unwrap_or_default().into(), exponent: 2 })
+    };
+    let enabled = b["is_enabled"].as_bool();
+    let credits = Credits {
+        enabled: enabled.unwrap_or(false),
+        status_unknown: enabled.is_none(),
+        spent: amount("used_credits"),
+        limit: amount("monthly_limit"),
+        ..Default::default()
+    };
+    (enabled.is_some() || credits.has_amounts()).then_some(credits)
 }
 
 /// Reads the usage endpoint's "spend" block. None when it is missing or says nothing.
@@ -161,14 +193,13 @@ pub fn credits_from_spend(block: Option<&Value>) -> Option<Credits> {
     let b = block.filter(|b| b.is_object())?;
     let credits = Credits {
         enabled: b.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+        status_unknown: !b["enabled"].is_boolean() && b["disabled_reason"].as_str().unwrap_or_default().is_empty(),
         disabled_reason: b.get("disabled_reason").and_then(Value::as_str).unwrap_or_default().to_string(),
         balance: Money::from_value(b.get("balance")),
         spent: Money::from_value(b.get("used")),
         limit: Money::from_value(b.get("limit")).or_else(|| Money::from_value(b.get("cap"))),
     };
-    let says_something =
-        credits.enabled || !credits.disabled_reason.is_empty() || credits.balance.is_some() || credits.spent.is_some();
-    says_something.then_some(credits)
+    (!credits.status_unknown || credits.has_amounts()).then_some(credits)
 }
 
 /// How many resets of one kind an account still holds. `kind` is "full", "session", or a
@@ -262,6 +293,10 @@ pub struct ModelWindow {
 pub enum RowKind {
     #[default]
     ClaudeCode,
+    Codex,
+    Zai,
+    Vast,
+    OpenRouter,
     SessionKey,
     Token,
 }
@@ -271,18 +306,26 @@ impl RowKind {
     pub fn config_value(self) -> &'static str {
         match self {
             RowKind::ClaudeCode => "claude_code",
+            RowKind::Vast => "vast",
+            RowKind::OpenRouter => "openrouter",
+            RowKind::Zai => "zai",
+            RowKind::Codex => "codex",
             RowKind::SessionKey => "session_key",
             RowKind::Token => "token",
         }
     }
 
     pub fn from_config_value(value: &str) -> Option<Self> {
-        [RowKind::ClaudeCode, RowKind::SessionKey, RowKind::Token].into_iter().find(|k| k.config_value() == value)
+        [RowKind::ClaudeCode, RowKind::Codex, RowKind::Vast, RowKind::OpenRouter, RowKind::Zai, RowKind::SessionKey, RowKind::Token].into_iter().find(|k| k.config_value() == value)
     }
 
     pub fn type_text(self) -> &'static str {
         match self {
             RowKind::ClaudeCode => t().type_claude_code,
+            RowKind::Vast => "Vast.ai",
+            RowKind::OpenRouter => "OpenRouter",
+            RowKind::Zai => "Z.ai Coding Plan",
+            RowKind::Codex => "Codex",
             RowKind::SessionKey => t().type_session_key,
             RowKind::Token => t().type_token,
         }
@@ -302,8 +345,14 @@ pub struct Reading {
     pub five_hour: Option<Window>,
     pub seven_day: Option<Window>,
     pub models: Vec<ModelWindow>,
+    pub wallet: Option<crate::provider::Wallet>,
+    pub zai: Vec<crate::zai::Limit>,
+    pub codex: Option<crate::codex::Details>,
     pub resets: Vec<ResetCount>,
     pub credits: Option<Credits>,
+    /// Explicitly paired session and the amounts it returned on this poll.
+    /// Kept separate so stale session values cannot overwrite token status.
+    pub credits_session: Option<(String, Option<Credits>)>,
     pub active: bool,
     pub err: Option<String>,
     // None for a live account. Set when the account can no longer be polled — Claude Code
@@ -329,8 +378,14 @@ impl Reading {
 
     /// The window the menu bar figure shows: the weekly limit, or the 5-hour window when
     /// the API reports no weekly one.
-    pub fn bar_window(&self) -> Option<Window> {
-        self.seven_day.or(self.five_hour)
+    pub fn bar_figure(&self) -> Option<(f64, Option<Stamp>)> {
+        if self.kind == RowKind::Zai {
+            return self.zai.iter().rev().find(|l| l.label != "MCP").map(|l| (l.pct, l.window.map(|w| w.resets_at)));
+        }
+        if let Some(data) = &self.codex {
+            return data.figure();
+        }
+        self.seven_day.or(self.five_hour).map(|w| (w.pct, Some(w.resets_at)))
     }
 
     pub fn key(&self) -> AccountKey {
@@ -338,7 +393,7 @@ impl Reading {
     }
 
     fn is_live(&self) -> bool {
-        self.err.is_none() && self.last_seen.is_none() && self.headline().is_some()
+        self.err.is_none() && self.last_seen.is_none() && self.bar_figure().is_some()
     }
 }
 
@@ -375,11 +430,19 @@ pub fn to_reading_at(kind: RowKind, name: &str, usage: Result<UsageResponse, Str
         seven_day: window_reading(u.seven_day.as_ref(), &u.limits, "weekly_all"),
         ..Default::default()
     };
-    if r.five_hour.is_none() && r.seven_day.is_none() {
+    r.credits = credits_from_spend(u.spend.as_ref())
+        .or_else(|| legacy_credits(u.extra_usage.as_ref()))
+        .or(u.header_credits);
+    if let Some(balance) = u.prepaid_balance {
+        let c = r.credits.get_or_insert_with(|| Credits { status_unknown: true, ..Default::default() });
+        c.balance = Some(balance);
+    }
+    // A session used solely for credit amounts can lack quota windows.
+    if r.five_hour.is_none() && r.seven_day.is_none()
+        && !(kind == RowKind::SessionKey && r.credits.as_ref().is_some_and(Credits::has_amounts)) {
         return Reading::failed(kind, name, t().shape_error);
     }
     r.resets = reset_counts(u.cedar_ember.as_ref(), now);
-    r.credits = credits_from_spend(u.spend.as_ref()).or(u.header_credits);
     // Per-model weekly caps arrive two ways depending on the account. The dedicated fields
     // are the older shape and now usually null; the scoped entries in limits[] are the
     // current one, and reading them means new model tiers appear without a code change.
@@ -439,7 +502,7 @@ pub fn detect_reset(prev: Option<WindowState>, resets_at: Stamp, utilization: f6
 /// a key added for the old one takes over from the old login's snapshot. Sorted by name so
 /// the menu keeps a stable order.
 pub fn merge_stale(mut live: Vec<Reading>, stale: &HashMap<String, Reading>) -> Vec<Reading> {
-    let covered: HashSet<String> = live.iter().map(|r| r.name.clone()).collect();
+    let covered: HashSet<String> = live.iter().filter(|r| !matches!(r.kind, RowKind::Codex | RowKind::Zai | RowKind::Vast | RowKind::OpenRouter)).map(|r| r.name.clone()).collect();
     let mut names: Vec<&String> = stale.keys().filter(|n| !covered.contains(*n)).collect();
     names.sort();
     live.extend(names.into_iter().map(|n| stale[n].clone()));
@@ -464,22 +527,26 @@ pub fn menu_bar_reading<'a>(
     let live = |name: &str, kind: Option<RowKind>| {
         rs.iter().find(|r| r.name == name && kind.is_none_or(|k| r.kind == k) && r.is_live())
     };
-    let pct = |r: &Reading| r.bar_window().map_or(0.0, |w| w.pct);
+    let pct = |r: &Reading| r.bar_figure().map_or(0.0, |w| w.0);
     let mut most_used: Option<&Reading> = None;
     for r in rs.iter().filter(|r| r.is_live()) {
         if most_used.map_or(true, |m| pct(r) > pct(m)) {
             most_used = Some(r);
         }
     }
+    let wallet = rs.iter().filter(|r| r.wallet.is_some() && r.err.is_none() && r.last_seen.is_none());
     if choice == MOST_USED_CHOICE {
-        return most_used;
+        return most_used.or_else(|| wallet.into_iter().next());
     }
     // A chosen key that is left out as the login's account gives way to the login of its
     // name — the same account.
     if !choice.is_empty() {
+        if let Some(r) = wallet.clone().find(|r| r.name == choice && choice_kind.is_none_or(|k| k == r.kind)) {
+            return Some(r);
+        }
         if let Some(r) = live(choice, choice_kind).or_else(|| live(choice, None)) {
             return Some(r);
         }
     }
-    claude_code.iter().find_map(|name| live(name, Some(RowKind::ClaudeCode))).or(most_used)
+    claude_code.iter().find_map(|name| live(name, Some(RowKind::ClaudeCode))).or(most_used).or_else(|| wallet.into_iter().next())
 }

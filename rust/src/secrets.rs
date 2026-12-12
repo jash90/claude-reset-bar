@@ -18,12 +18,14 @@ fn service() -> String {
 pub enum KeyKind {
     SessionKey,
     Token,
+    Api(crate::provider::Provider),
 }
 
 /// The name a key is stored under: the kind and the account's name.
 pub fn key_account(kind: KeyKind, name: &str) -> String {
     match kind {
         KeyKind::SessionKey => format!("sessionKey:{name}"),
+        KeyKind::Api(p) => format!("{}:{name}", p.kind().config_value()),
         KeyKind::Token => format!("token:{name}"),
     }
 }

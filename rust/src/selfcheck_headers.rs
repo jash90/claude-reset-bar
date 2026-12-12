@@ -120,6 +120,7 @@ fn read_payload(raw: &str) -> Reading {
 /// state alone from the inference headers.
 pub fn credits() {
     set_language("en");
+    linked_session();
     // The block as a real response carried it, for an account whose credits ran out.
     let ran_out = read_payload(
         r#"{"seven_day":{"utilization":57,"resets_at":"2026-12-05T23:00:00+00:00"},
@@ -133,11 +134,26 @@ pub fn credits() {
     let credits = ran_out.credits.clone().unwrap_or_default();
     check(!credits.enabled && credits.balance.is_none(), "credits that ran out are off, with no balance");
     check(credits.limit == Some(Money { minor: 4000, currency: "EUR".into(), exponent: 2 }), "the monthly cap is read");
-    check(credits_line(&credits).as_deref() == Some("   credits  none left"), "credits that ran out say so");
-    check(reading_lines(&[ran_out]).iter().any(|l| l.contains("credits  none left")), "the menu shows the credits");
+    check(credits_line(&credits).is_some_and(|s| s.contains("balance unavailable") && s.contains("€40.00")), "credits that ran out say so");
+    check(reading_lines(&[ran_out]).iter().any(|l| l.contains("credits  balance unavailable")), "the menu shows the credits");
 
-    // No account has shown a balance yet, so this one is assumed to come in the shape of the
-    // other amounts.
+    let mut usage: UsageResponse = serde_json::from_value(serde_json::json!({
+        "spend":{"enabled":false,"disabled_reason":"out_of_credits","balance":null,
+                 "limit":{"amount_minor":4000,"currency":"EUR"}}
+    })).unwrap();
+    usage.prepaid_balance = crate::http::prepaid_money(&serde_json::json!({
+        "balance":{"money":{"amount_minor":4244,"currency":"EUR","exponent":2}},
+        "amount":4000,"currency":"EUR"
+    }));
+    let session = to_reading(RowKind::SessionKey, "web", Ok(usage));
+    let line = credits_line(session.credits.as_ref().unwrap()).unwrap();
+    check(line.contains("€42.44 left") && line.contains("€40.00") && !line.contains("unavailable"),
+        "prepaid balance overrides quota status without replacing the cap");
+    for amount in [-1, 0, 123] {
+        let doc = serde_json::json!({"amount":amount,"currency":"USD"});
+        check(crate::http::prepaid_money(&doc).unwrap().minor == amount, "signed prepaid cents");
+    }
+    check(crate::http::prepaid_money(&serde_json::json!({"amount":42})).is_none(), "require explicit currency");
     let live = read_payload(
         r#"{"seven_day":{"utilization":5,"resets_at":"2026-12-05T23:00:00+00:00"},
           "spend":{"used":{"amount_minor":310,"currency":"EUR","exponent":2},
@@ -177,7 +193,7 @@ pub fn credits() {
         let reading = to_reading(RowKind::Token, "acc", usage_from_headers(&h, "").ok_or_else(String::new));
         reading.credits.as_ref().and_then(credits_line).unwrap_or_default()
     };
-    check(probed("rejected", "out_of_credits") == "   credits  none left", "headers: out of credits");
+    check(probed("rejected", "out_of_credits") == "   credits  balance unavailable", "headers: out of credits");
     check(
         probed("rejected", "org_level_disabled") == "   credits  turned off for the organization",
         "headers: turned off for the organization",
@@ -195,4 +211,49 @@ pub fn credits() {
             "the credits strings exist in every language",
         );
     }
+}
+
+fn linked_session() {
+    use crate::{app::link_credits, config, http};
+    let raw = r#"{"oauth_accounts":[{"name":"work","credits_session":"web"}]}"#;
+    let cfg = config::parse_config(raw);
+    let mut doc: serde_json::Map<String, serde_json::Value> = serde_json::from_str(raw).unwrap();
+    config::relink_credits(&mut doc, "web", Some("new"));
+    check(doc["oauth_accounts"][0]["credits_session"] == "new", "renaming a session keeps its links");
+    config::relink_credits(&mut doc, "new", None);
+    check(doc["oauth_accounts"][0].get("credits_session").is_none(), "deleting a session removes links");
+    let payload: UsageResponse = serde_json::from_str(r#"{
+        "spend":{"balance":{"money":{"amount_minor":"1234","currency":"EUR"}}}
+    }"#).unwrap();
+    let session = to_reading(RowKind::SessionKey, "web", Ok(payload));
+    check(session.err.is_none() && session.seven_day.is_none(), "a session may supply credit amounts alone");
+    let headers = headers(&[
+        ("anthropic-ratelimit-unified-7d-utilization", "0.56"),
+        ("anthropic-ratelimit-unified-7d-reset", "1796511600"),
+        ("anthropic-ratelimit-unified-overage-status", "rejected"),
+        ("anthropic-ratelimit-unified-overage-disabled-reason", "org_level_disabled"),
+    ]);
+    let token = to_reading(RowKind::Token, "work", Ok(usage_from_headers(&headers, "").unwrap()));
+    let mut rows = [token, session];
+    check(!reading_lines(&rows[..1]).join(" ").contains("12.34"), "no automatic account association");
+    link_credits(&cfg, &mut rows);
+    let lines = reading_lines(&rows[..1]).join(" ");
+    check(lines.contains("€12.34 left · via web") && lines.contains("turned off for the organization")
+        && lines.contains("56%"), "session adds amounts without overwriting token status or limits");
+    rows[1] = Reading::failed(RowKind::SessionKey, "web", "expired");
+    link_credits(&cfg, &mut rows);
+    let lines = reading_lines(&rows[..1]).join(" ");
+    check(!lines.contains("12.34") && lines.contains("unavailable from web") && lines.contains("56%"),
+        "failed session drops linked amounts and preserves token limits");
+    let legacy: UsageResponse = serde_json::from_str(r#"{
+        "extra_usage":{"is_enabled":true,"monthly_limit":100000,"used_credits":45710}
+    }"#).unwrap();
+    let legacy = to_reading(RowKind::SessionKey, "web", Ok(legacy)).credits.unwrap();
+    check(legacy.balance.is_none() && credits_line(&legacy).unwrap().contains("457.10 of 1000.00"),
+        "legacy credit spending is distinct from a cash balance");
+    let invalid = config::Account { org_id: "../other".into(), ..Default::default() };
+    check(matches!(http::fetch_usage_session(&invalid), Err(FetchError::Other(e)) if e == t().org_id_needed),
+        "unsafe organization paths are rejected before networking");
+    check(matches!(http::organizations("sk-ant-api01-scratch"), Err(FetchError::Other(e)) if e == t().session_key_invalid),
+        "API keys cannot be used as cookies");
 }

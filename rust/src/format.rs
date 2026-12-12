@@ -89,9 +89,9 @@ pub fn reset_line(count: i64, kind: &str) -> String {
 /// An amount in the active language: "€12.34" or "12,34 €". A currency without a symbol of
 /// its own follows the number by its code.
 pub fn money(m: &Money) -> String {
-    let scale = 10i64.pow(m.exponent);
+    let scale = 10u64.pow(m.exponent);
     let sign = if m.minor < 0 { "-" } else { "" };
-    let (whole, fraction) = (m.minor.abs() / scale, m.minor.abs() % scale);
+    let (whole, fraction) = (m.minor.unsigned_abs() / scale, m.minor.unsigned_abs() % scale);
     let number = if m.exponent == 0 {
         format!("{sign}{whole}")
     } else {
@@ -118,19 +118,20 @@ pub fn credits_line(c: &Credits) -> Option<String> {
     if let Some(balance) = &c.balance {
         parts.push(fill(t().credits_left, &[&money(balance)]));
     }
-    if c.enabled {
-        match (&c.spent, &c.limit) {
-            (Some(spent), Some(limit)) => parts.push(fill(t().credits_spent, &[&money(spent), &money(limit)])),
-            _ if c.balance.is_none() => parts.push(t().credits_on.to_string()),
-            _ => {}
-        }
-    } else {
+    if !c.enabled && !c.status_unknown && !(c.disabled_reason == "out_of_credits" && c.balance.is_some()) {
         let why = match c.disabled_reason.as_str() {
             "out_of_credits" => t().credits_out,
             "org_level_disabled" => t().credits_org_off,
             _ => t().credits_off,
         };
         parts.push(why.to_string());
+    }
+    match (&c.spent, &c.limit) {
+        (Some(spent), Some(limit)) => parts.push(fill(t().credits_spent, &[&money(spent), &money(limit)])),
+        (Some(spent), None) => parts.push(fill(t().credits_spent_only, &[&money(spent)])),
+        (None, Some(limit)) => parts.push(fill(t().credits_limit_only, &[&money(limit)])),
+        _ if parts.is_empty() && c.enabled => parts.push(t().credits_on.to_string()),
+        _ => {}
     }
     (!parts.is_empty()).then(|| fill(t().credits_line, &[&parts.join(" · ")]))
 }

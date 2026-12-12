@@ -63,6 +63,11 @@ fn decode_rgba(png_bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub fn run() {
+    crate::zai::self_check();
+    crate::provider::self_check();
+    #[cfg(target_os = "macos")]
+    crate::app::check_login_cards();
+    crate::billing::check();
     reset_detection();
     formatting_and_languages();
     icons();
@@ -70,6 +75,7 @@ pub fn run() {
     payloads();
     crate::selfcheck_headers::header_readings();
     crate::selfcheck_headers::credits();
+    crate::codex::self_check();
     menu_bar_choice();
     limit_resets();
     gauges_and_snapshots();

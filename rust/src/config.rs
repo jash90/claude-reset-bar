@@ -34,6 +34,9 @@ pub struct OAuthAccount {
     pub name: String,
     #[serde(default, deserialize_with = "lenient")]
     pub token: String,
+    /// Explicit name of the claude.ai session used for this token's credit amounts.
+    #[serde(default, deserialize_with = "lenient")]
+    pub credits_session: String,
     #[serde(default, deserialize_with = "lenient")]
     pub keychain: bool,
     /// The email of the token's account, when the token could read it as it was added. A
@@ -45,6 +48,14 @@ pub struct OAuthAccount {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Config {
     #[serde(default, deserialize_with = "lenient_list")]
+    pub billing_links: Vec<crate::billing::Link>,
+    #[serde(default, deserialize_with = "lenient_list")]
+    pub zai_accounts: Vec<OAuthAccount>,
+    #[serde(default, deserialize_with = "lenient_list")]
+    pub vast_accounts: Vec<OAuthAccount>,
+    #[serde(default, deserialize_with = "lenient_list")]
+    pub openrouter_accounts: Vec<OAuthAccount>,
+    #[serde(default, deserialize_with = "lenient_list")]
     pub accounts: Vec<Account>,
     #[serde(default, deserialize_with = "lenient_list")]
     pub oauth_accounts: Vec<OAuthAccount>,
@@ -52,6 +63,12 @@ pub struct Config {
     /// window. Hiding never touches the login itself.
     #[serde(default, deserialize_with = "lenient")]
     pub hidden_logins: Vec<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub hidden_codex: Vec<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub codex_profiles: std::collections::BTreeMap<String, PathBuf>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub codex_binary: PathBuf,
     /// The account the tray figure follows: empty for the Claude Code login,
     /// `MOST_USED_CHOICE` for the fullest account, or an account's name.
     #[serde(default, deserialize_with = "lenient")]
@@ -68,6 +85,13 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn api_accounts(&self) -> impl Iterator<Item = (crate::provider::Provider, &OAuthAccount)> {
+        use crate::provider::Provider::*;
+        [(Zai, &self.zai_accounts), (Vast, &self.vast_accounts), (OpenRouter, &self.openrouter_accounts)]
+            .into_iter().flat_map(|(p, accounts)| accounts.iter().map(move |a| (p, a)))
+            .filter(|(_, a)| !a.name.is_empty() && (a.keychain || !a.token.is_empty()))
+    }
+
     /// Every account the config names, in display order. An unfilled skeleton entry is not
     /// an account.
     pub fn configured_names(&self) -> Vec<String> {
@@ -81,7 +105,7 @@ impl Config {
             .iter()
             .filter(|a| !a.name.is_empty() && (!a.token.is_empty() || a.keychain))
             .map(|a| a.name.clone());
-        sessions.chain(tokens).collect()
+        sessions.chain(tokens).chain(self.api_accounts().map(|(_, a)| a.name.clone())).collect()
     }
 }
 
@@ -238,6 +262,16 @@ pub fn push_entry(doc: &mut Map<String, Value>, list: &str, entry: Value) {
 pub fn edit_entry(doc: &mut Map<String, Value>, list: &str, name: &str, edit: impl Fn(&mut Map<String, Value>)) {
     let entries = list_mut(doc, list).into_iter().flatten();
     entries.filter(|e| is_named(e, name)).filter_map(Value::as_object_mut).for_each(edit);
+}
+
+/// Keep links intact on rename. Unlink on removal or key replacement so a
+/// different account reusing the name cannot silently supply the old token.
+pub fn relink_credits(doc: &mut Map<String, Value>, from: &str, to: Option<&str>) {
+    for entry in list_mut(doc, TOKEN_LIST).into_iter().flatten().filter_map(Value::as_object_mut) {
+        if entry.get("credits_session").and_then(Value::as_str) == Some(from) {
+            set_field(entry, "credits_session", to.map(Value::from));
+        }
+    }
 }
 
 pub fn remove_entry(doc: &mut Map<String, Value>, list: &str, name: &str) {

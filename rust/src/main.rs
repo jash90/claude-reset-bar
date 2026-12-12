@@ -1,4 +1,4 @@
-//! Claude Reset Bar — a tray icon showing Claude usage limits that notifies you the moment a
+//! Claude Reset Bar — a tray icon showing Claude and Codex limits that notifies you the moment a
 //! 5-hour or 7-day window resets. macOS, Windows, Linux.
 //!
 //! Shares its reset-detection logic and config file with the native macOS app
@@ -10,6 +10,10 @@
 mod accounts;
 mod accounts_window;
 mod app;
+mod billing;
+mod codex;
+mod zai;
+mod provider;
 mod config;
 mod credentials;
 mod format;
@@ -17,6 +21,8 @@ mod http;
 mod i18n;
 mod icon;
 mod model;
+#[cfg(target_os = "macos")]
+mod panel;
 mod secrets;
 mod selfcheck;
 mod selfcheck_headers;
@@ -85,6 +91,19 @@ fn main() {
             println!("notification sent");
             return;
         }
+        #[cfg(target_os = "macos")]
+        ["--once", "--claude-api"] => exit(panel::check_claude_api()),
+        ["--once", "--codex"] => {
+            let cfg = config::load_config();
+            let rows: Vec<_> = codex::profiles(&cfg).iter().map(codex::read).collect();
+            for line in view::reading_lines(&rows) {
+                println!("{line}");
+            }
+            if rows.is_empty() || rows.iter().any(|r| r.err.is_some()) {
+                exit(1);
+            }
+            return;
+        }
         // Reads every account once and prints the menu rows, without a tray.
         ["--once", ..] => {
             app::poll();
@@ -103,6 +122,10 @@ fn main() {
     let start = |show: app::ViewSink| {
         std::thread::spawn(move || app::run_worker(inbox, show));
     };
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("CLAUDE_RESET_BAR_CLASSIC").is_none() {
+        panel::run(commands, start);
+    }
     #[cfg(not(target_os = "linux"))]
     tray_desktop::run(commands, start);
     #[cfg(target_os = "linux")]

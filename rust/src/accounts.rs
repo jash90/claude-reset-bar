@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::app;
+use crate::provider::Provider;
 use crate::config::{self, Config, SESSION_LIST, TOKEN_LIST};
 use crate::credentials::is_oauth_token;
 use crate::format::pct;
@@ -24,13 +25,22 @@ pub struct AccountRow {
     /// A Claude Code login hidden from the menu.
     pub hidden: bool,
     pub status: String,
+    pub credits_session: String,
+    #[cfg(target_os = "macos")]
+    pub display_name: String,
+    #[cfg(target_os = "macos")]
+    pub local_login: Option<String>,
+    #[cfg(target_os = "macos")]
+    pub billing_identity: Option<String>,
+    #[cfg(target_os = "macos")]
+    pub meters: Vec<(String, Option<f64>)>,
 }
 
 impl AccountRow {
     /// Only accounts added to the app have a name and a key of their own to change.
     /// Claude Code logins belong to Claude Code; they can only be hidden.
     pub fn editable(&self) -> bool {
-        self.kind != RowKind::ClaudeCode
+        !matches!(self.kind, RowKind::ClaudeCode | RowKind::Codex)
     }
 
     pub fn type_text(&self) -> &'static str {
@@ -41,6 +51,7 @@ impl AccountRow {
     pub fn key_text(&self) -> &'static str {
         match self.kind {
             RowKind::ClaudeCode => t().key_claude_code,
+            RowKind::Codex => "Codex CLI",
             _ if self.in_store => t().key_in_keychain,
             _ => t().key_in_config,
         }
@@ -51,10 +62,17 @@ impl AccountRow {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum EditRequest {
-    Add { name: String, key: String },
+    Billing { link: crate::billing::Link, remove: bool },
+    AddApi { provider: Provider, name: String, key: String },
+    RemoveApi { provider: Provider, name: String },
+    AddCodex { name: String, home: String },
+    RemoveCodex { name: String },
+    SetCreditsSession { name: String, session: String },
+    Add { name: String, key: String, #[serde(default)] org_id: String },
     Rename { name: String, kind: RowKind, to: String },
-    ReplaceKey { name: String, kind: RowKind, key: String },
+    ReplaceKey { name: String, kind: RowKind, key: String, #[serde(default)] org_id: String },
     Remove { name: String },
+    SetCodexHidden { name: String, hidden: bool },
     SetHidden { name: String, hidden: bool },
 }
 
@@ -65,6 +83,7 @@ pub struct EditResult {
     pub error: bool,
     /// The add form's fields were used up and should be emptied.
     pub clear_form: bool,
+    pub organizations: Vec<(String, String)>,
 }
 
 type Edit = Result<String, String>;
@@ -74,8 +93,27 @@ fn status_text(readings: &[Reading], kind: RowKind, name: &str) -> String {
     if let Some(err) = &r.err {
         return err.clone();
     }
+    if let Some(data) = &r.codex {
+        return data.status();
+    }
+    if let Some(wallet) = &r.wallet { return wallet.summary(); }
+    if kind == RowKind::Zai {
+        return r.zai.iter().map(|l| format!("{} {}", l.label, pct(l.pct))).collect::<Vec<_>>().join("  ");
+    }
     let figure = |w: Option<crate::model::Window>| w.map_or("—".to_string(), |w| pct(w.pct));
     fill(t().status_line, &[&figure(r.five_hour), &figure(r.seven_day)])
+}
+
+// Only combine Claude credentials. Codex profiles have independent workspaces.
+#[cfg(target_os = "macos")]
+pub fn local_login<'a>(cfg: &Config, logins: &'a [String], kind: RowKind, name: &str) -> Option<&'a str> {
+    let email = match kind {
+        RowKind::Token => cfg.oauth_accounts.iter().find(|t| t.name == name)
+            .map(|t| t.email.as_str()).filter(|e| !e.is_empty()).unwrap_or(name),
+        RowKind::SessionKey => name,
+        _ => return None,
+    };
+    logins.iter().find(|l| l.contains('@') && l.eq_ignore_ascii_case(email)).map(String::as_str)
 }
 
 /// Every account, in the order the window lists them: Claude Code logins, the hidden ones,
@@ -89,9 +127,18 @@ pub fn rows() -> Vec<AccountRow> {
         kind,
         in_store,
         hidden,
+        credits_session: String::new(),
+        #[cfg(target_os = "macos")]
+        display_name: name.into(),
+        #[cfg(target_os = "macos")]
+        local_login: None,
+        #[cfg(target_os = "macos")]
+        billing_identity: None,
+        #[cfg(target_os = "macos")]
+        meters: Vec::new(),
         status: if hidden {
             t().status_hidden.to_string()
-        } else if kind != RowKind::ClaudeCode && shadowed.contains(name) {
+        } else if matches!(kind, RowKind::Token | RowKind::SessionKey) && shadowed.contains(name) {
             t().status_same_as_login.to_string()
         } else {
             status_text(&readings, kind, name)
@@ -99,10 +146,41 @@ pub fn rows() -> Vec<AccountRow> {
     };
     let mut rows: Vec<AccountRow> = logins.iter().map(|n| row(n, RowKind::ClaudeCode, true, false)).collect();
     rows.extend(cfg.hidden_logins.iter().map(|n| row(n, RowKind::ClaudeCode, true, true)));
+    for r in readings.iter().filter(|r| r.kind == RowKind::Codex && !cfg.hidden_codex.contains(&r.name)) {
+        rows.push(row(&r.name, r.kind, false, false));
+    }
+    rows.extend(cfg.hidden_codex.iter().map(|n| row(n, RowKind::Codex, false, true)));
     let sessions = cfg.accounts.iter().filter(|a| !a.name.is_empty() && (a.keychain || !a.session_key.is_empty()));
     rows.extend(sessions.map(|a| row(&a.name, RowKind::SessionKey, a.keychain, false)));
     let tokens = cfg.oauth_accounts.iter().filter(|a| !a.name.is_empty() && (a.keychain || !a.token.is_empty()));
-    rows.extend(tokens.map(|a| row(&a.name, RowKind::Token, a.keychain, false)));
+    rows.extend(tokens.map(|a| AccountRow {
+        credits_session: a.credits_session.clone(),
+        ..row(&a.name, RowKind::Token, a.keychain, false)
+    }));
+    rows.extend(cfg.api_accounts().map(|(provider, a)| row(&a.name, provider.kind(), a.keychain, false)));
+    #[cfg(target_os = "macos")]
+    for item in &mut rows {
+        item.local_login = local_login(&cfg, &logins, item.kind, &item.name).map(str::to_owned);
+        if let Some(r) = readings.iter().find(|r| r.name == item.name && r.kind == item.kind && r.last_seen.is_none()) {
+            item.billing_identity = crate::billing::identity(r);
+        } else if matches!(item.kind, RowKind::SessionKey | RowKind::Token) {
+            item.billing_identity = Some(String::new());
+        }
+        if item.hidden || (item.editable() && shadowed.contains(&item.name)) {
+            continue;
+        }
+        let Some(r) = readings.iter().find(|r| r.name == item.name && r.kind == item.kind && r.err.is_none()) else {
+            continue;
+        };
+        if let Some(data) = &r.codex {
+            item.display_name = data.label(&r.name);
+            item.meters = data.account_meters();
+        } else if r.kind == RowKind::Zai {
+            item.meters = r.zai.iter().filter(|l| l.label != "MCP").map(|l| (l.label.into(), Some(l.pct))).collect();
+        } else if r.five_hour.is_some() || r.seven_day.is_some() {
+            item.meters = vec![("5h".into(), r.five_hour.map(|w| w.pct)), ("7d".into(), r.seven_day.map(|w| w.pct))];
+        }
+    }
     rows
 }
 
@@ -120,11 +198,39 @@ struct VerifiedKey {
     email: Option<String>,
 }
 
+/// The key remains in the window while the user selects an organization.
+/// Revalidate the selected ID against the memberships on the next request.
+#[derive(Default)]
+struct OrgChoice {
+    selected: String,
+    options: Vec<(String, String)>,
+}
+
+impl OrgChoice {
+    fn resolve(&mut self, orgs: Vec<(String, String)>) -> Edit {
+        if orgs.is_empty() {
+            return Err(t().shape_error.into());
+        }
+        if let Some((id, _)) = orgs.iter().find(|(id, _)| id == &self.selected || (self.selected.is_empty() && orgs.len() == 1)) {
+            return Ok(id.clone());
+        }
+        self.options = orgs;
+        Err(t().choose_org.into())
+    }
+}
+
 /// Checks a key before anything is saved: a token must be able to read usage limits, a
 /// sessionKey must lead to an organization.
-fn verify(key: &str) -> Result<VerifiedKey, String> {
+fn verify(kind: KeyKind, key: &str, choice: &mut OrgChoice) -> Result<VerifiedKey, String> {
+    if let KeyKind::Api(provider) = kind {
+        provider.read("", key).map_err(|e| e.to_string())?;
+        return Ok(VerifiedKey::default());
+    }
+    if key.starts_with("sk-or-") {
+        return Err(fill(t().wrong_key_kind, &[t().type_session_key]));
+    }
     if !is_oauth_token(key) {
-        let org_id = http::discover_org_id(key).map_err(|e| e.to_string())?;
+        let org_id = choice.resolve(http::organizations(key).map_err(|e| e.to_string())?)?;
         return Ok(VerifiedKey { org_id: Some(org_id), email: None });
     }
     let usage = http::fetch_usage_for_token(key).map_err(|e| match e {
@@ -141,6 +247,7 @@ fn verify(key: &str) -> Result<VerifiedKey, String> {
 fn list_of(kind: KeyKind) -> &'static str {
     match kind {
         KeyKind::SessionKey => SESSION_LIST,
+        KeyKind::Api(provider) => provider.list(),
         KeyKind::Token => TOKEN_LIST,
     }
 }
@@ -148,12 +255,18 @@ fn list_of(kind: KeyKind) -> &'static str {
 fn key_field(kind: KeyKind) -> &'static str {
     match kind {
         KeyKind::SessionKey => "session_key",
-        KeyKind::Token => "token",
+        KeyKind::Api(_) | KeyKind::Token => "token",
     }
 }
 
 fn key_kind(kind: RowKind) -> KeyKind {
-    if kind == RowKind::Token {
+    if kind == RowKind::Vast {
+        KeyKind::Api(Provider::Vast)
+    } else if kind == RowKind::OpenRouter {
+        KeyKind::Api(Provider::OpenRouter)
+    } else if kind == RowKind::Zai {
+        KeyKind::Api(Provider::Zai)
+    } else if kind == RowKind::Token {
         KeyKind::Token
     } else {
         KeyKind::SessionKey
@@ -175,19 +288,19 @@ fn store_key(kind: KeyKind, name: &str, key: &str) -> Result<bool, String> {
     }
 }
 
-fn add(raw_name: &str, raw_key: &str) -> Edit {
+fn add(provider: Option<Provider>, raw_name: &str, raw_key: &str, choice: &mut OrgChoice) -> Edit {
     let (name, key) = (raw_name.trim(), raw_key.trim());
     if key.is_empty() {
         return Err(t().key_required.to_string());
     }
-    let kind = if is_oauth_token(key) { KeyKind::Token } else { KeyKind::SessionKey };
-    if kind == KeyKind::SessionKey && name.is_empty() {
+    let kind = if let Some(p) = provider { KeyKind::Api(p) } else if is_oauth_token(key) { KeyKind::Token } else { KeyKind::SessionKey };
+    if kind != KeyKind::Token && name.is_empty() {
         return Err(t().name_required.to_string());
     }
     if !name.is_empty() && is_taken(name) {
         return Err(fill(t().account_exists, &[name]));
     }
-    let found = verify(key)?;
+    let found = verify(kind, key, choice)?;
     // A token's account is named by its email when no name was given.
     let name = match (name.is_empty(), &found.email) {
         (false, _) => name.to_string(),
@@ -213,19 +326,20 @@ fn add(raw_name: &str, raw_key: &str) -> Edit {
 
 /// Checks the new key the same way adding an account does, and only then replaces the old
 /// one.
-fn replace_key(name: &str, row_kind: RowKind, raw_key: &str) -> Edit {
+fn replace_key(name: &str, row_kind: RowKind, raw_key: &str, choice: &mut OrgChoice) -> Edit {
     let key = raw_key.trim();
     if key.is_empty() {
         return Err(t().key_required.to_string());
     }
     let kind = key_kind(row_kind);
-    if is_oauth_token(key) != (kind == KeyKind::Token) {
+    if !matches!(kind, KeyKind::Api(_)) && is_oauth_token(key) != (kind == KeyKind::Token) {
         let expected = if kind == KeyKind::Token { t().type_token } else { t().type_session_key };
         return Err(fill(t().wrong_key_kind, &[expected]));
     }
-    let found = verify(key)?;
+    let found = verify(kind, key, choice)?;
     let in_store = store_key(kind, name, key)?;
     save(|doc| {
+        crate::billing::relink(doc, row_kind, name, None);
         config::edit_entry(doc, list_of(kind), name, |entry| {
             entry.insert(key_field(kind).into(), json!(if in_store { "" } else { key }));
             entry.insert("keychain".into(), json!(in_store));
@@ -235,12 +349,16 @@ fn replace_key(name: &str, row_kind: RowKind, raw_key: &str) -> Edit {
             // The new key may be another account's: an email it cannot read must not stay
             // behind from the old one.
             if kind == KeyKind::Token {
+                entry.remove("credits_session");
                 match &found.email {
                     Some(email) => entry.insert("email".into(), json!(email)),
                     None => entry.remove("email"),
                 };
             }
-        })
+        });
+        if kind == KeyKind::SessionKey {
+            config::relink_credits(doc, name, None);
+        }
     })?;
     app::drop_baseline(row_kind, name);
     Ok(fill(t().msg_key_replaced, &[name]))
@@ -263,9 +381,13 @@ fn rename(from: &str, row_kind: RowKind, raw_to: &str) -> Edit {
         secrets::store(&new_key, &key).map_err(|e| fill(t().keychain_failed, &[&e]))?;
     }
     let saved = save(|doc| {
+        crate::billing::relink(doc, row_kind, from, Some(to));
         config::edit_entry(doc, list_of(kind), from, |entry| {
             entry.insert("name".into(), json!(to));
-        })
+        });
+        if kind == KeyKind::SessionKey {
+            config::relink_credits(doc, from, Some(to));
+        }
     });
     if in_store {
         // Whichever name lost holds a copy of the key that nothing points at any more.
@@ -278,6 +400,9 @@ fn rename(from: &str, row_kind: RowKind, raw_to: &str) -> Edit {
 
 fn remove(name: &str) -> Edit {
     save(|doc| {
+        config::relink_credits(doc, name, None);
+        crate::billing::relink(doc, RowKind::SessionKey, name, None);
+        crate::billing::relink(doc, RowKind::Token, name, None);
         config::remove_entry(doc, SESSION_LIST, name);
         config::remove_entry(doc, TOKEN_LIST, name);
     })?;
@@ -288,32 +413,111 @@ fn remove(name: &str) -> Edit {
     Ok(fill(t().msg_removed, &[name]))
 }
 
-/// Hides a Claude Code login from the menu, or shows it again. The login itself — its
-/// stored credentials, Claude Code's session — is never touched.
-fn set_hidden(name: &str, hidden: bool) -> Edit {
-    let mut list: Vec<String> = config::load_config().hidden_logins.into_iter().filter(|n| n != name).collect();
+fn add_codex(name: &str, home: &str) -> Edit {
+    let name = name.trim();
+    let path = std::path::Path::new(home.trim());
+    if name.is_empty() || name == "CODEX_HOME" || !path.is_absolute() || !path.is_dir()
+        || !(path.join("auth.json").is_file() || path.join("config.toml").is_file()) {
+        return Err(t().codex_hint.into());
+    }
+    let mut cfg = config::load_config();
+    cfg.hidden_codex.clear();
+    let full = format!("Codex · {name}");
+    if cfg.codex_profiles.contains_key(name) {
+        return Err(t().codex_duplicate.into());
+    }
+    let canonical = path.canonicalize().map_err(|_| t().codex_hint)?;
+    if crate::codex::profiles(&cfg).iter().any(|p| p.home.canonicalize().ok().as_ref() == Some(&canonical)) {
+        return Err(t().codex_duplicate.into());
+    }
+    cfg.codex_profiles.insert(name.into(), path.to_owned());
+    let profile = crate::codex::profiles(&cfg).into_iter().find(|p| p.name == full).ok_or(t().codex_duplicate)?;
+    if let Some(err) = crate::codex::read(&profile).err {
+        return Err(err);
+    }
+    save(|doc| config::set_field(doc, "codex_profiles", Some(json!(cfg.codex_profiles))))?;
+    Ok(fill(t().msg_added, &[&full]))
+}
+
+/// Only detach the profile. Its files and login belong to the CLI.
+fn remove_codex(name: &str) -> Edit {
+    let alias = name.strip_prefix("Codex · ").ok_or(t().codex_hint)?;
+    let mut cfg = config::load_config();
+    cfg.codex_profiles.remove(alias).ok_or(t().codex_hint)?;
+    cfg.hidden_codex.retain(|n| n != name);
+    save(|doc| {
+        config::set_field(doc, "codex_profiles", (!cfg.codex_profiles.is_empty()).then(|| json!(cfg.codex_profiles)));
+        crate::billing::relink(doc, RowKind::Codex, name, None);
+        config::set_field(doc, "hidden_codex", (!cfg.hidden_codex.is_empty()).then(|| json!(cfg.hidden_codex)));
+    })?;
+    app::forget(RowKind::Codex, name);
+    Ok(fill(t().msg_removed, &[name]))
+}
+
+fn set_hidden(kind: RowKind, name: &str, hidden: bool) -> Edit {
+    let cfg = config::load_config();
+    let (field, names) = if kind == RowKind::Codex {
+        ("hidden_codex", cfg.hidden_codex)
+    } else {
+        ("hidden_logins", cfg.hidden_logins)
+    };
+    let mut list: Vec<String> = names.into_iter().filter(|n| n != name).collect();
     if hidden {
         list.push(name.to_string());
     }
-    save(|doc| config::set_field(doc, "hidden_logins", (!list.is_empty()).then(|| json!(list))))?;
+    save(|doc| config::set_field(doc, field, (!list.is_empty()).then(|| json!(list))))?;
     if hidden {
-        app::forget(RowKind::ClaudeCode, name);
+        app::forget(kind, name);
     }
     Ok(fill(if hidden { t().msg_hidden } else { t().msg_shown }, &[name]))
 }
 
+fn set_credits_session(name: &str, session: &str) -> Edit {
+    let cfg = config::load_config();
+    if !cfg.oauth_accounts.iter().any(|a| a.name == name)
+        || (!session.is_empty() && !cfg.accounts.iter().any(|a| a.name == session && (a.keychain || !a.session_key.is_empty()))) {
+        return Err(t().key_missing.into());
+    }
+    save(|doc| {
+        config::edit_entry(doc, TOKEN_LIST, name, |entry| {
+            config::set_field(entry, "credits_session", (!session.is_empty()).then(|| json!(session)));
+        });
+    })?;
+    Ok(fill(t().credits_changed, &[name]))
+}
+
 pub fn apply(request: EditRequest) -> EditResult {
-    let clear_form = matches!(request, EditRequest::Add { .. });
+    let clear_form = matches!(request, EditRequest::Add { .. } | EditRequest::AddApi { .. } | EditRequest::AddCodex { .. });
+    let mut choice = OrgChoice::default();
     let outcome = match &request {
-        EditRequest::Add { name, key } => add(name, key),
+        EditRequest::Billing { link, remove } => crate::billing::update(link.clone(), *remove).map(|_| {
+            if t().code == "pl" { "Zaktualizowano powiązanie API." } else { "API link updated." }.into()
+        }),
+        EditRequest::SetCreditsSession { name, session } => set_credits_session(name, session),
+        EditRequest::AddApi { provider, name, key } => add(Some(*provider), name, key, &mut choice),
+        EditRequest::RemoveApi { provider, name } => save(|doc| config::remove_entry(doc, provider.list(), name)).map(|_| {
+            secrets::delete(&key_account(KeyKind::Api(*provider), name));
+            app::forget(provider.kind(), name);
+            fill(t().msg_removed, &[name])
+        }),
+        EditRequest::AddCodex { name, home } => add_codex(name, home),
+        EditRequest::RemoveCodex { name } => remove_codex(name),
+        EditRequest::Add { name, key, org_id } => {
+            choice.selected = org_id.clone();
+            add(None, name, key, &mut choice)
+        }
         EditRequest::Rename { name, kind, to } => rename(name, *kind, to),
-        EditRequest::ReplaceKey { name, kind, key } => replace_key(name, *kind, key),
+        EditRequest::ReplaceKey { name, kind, key, org_id } => {
+            choice.selected = org_id.clone();
+            replace_key(name, *kind, key, &mut choice)
+        }
         EditRequest::Remove { name } => remove(name),
-        EditRequest::SetHidden { name, hidden } => set_hidden(name, *hidden),
+        EditRequest::SetHidden { name, hidden } => set_hidden(RowKind::ClaudeCode, name, *hidden),
+        EditRequest::SetCodexHidden { name, hidden } => set_hidden(RowKind::Codex, name, *hidden),
     };
     match outcome {
-        Ok(text) => EditResult { text, error: false, clear_form },
-        Err(text) => EditResult { text, error: true, clear_form: false },
+        Ok(text) => EditResult { text, error: false, clear_form, organizations: Vec::new() },
+        Err(text) => EditResult { text, error: choice.options.is_empty(), clear_form: false, organizations: choice.options },
     }
 }
 
@@ -332,6 +536,8 @@ pub fn move_keys_to_store(cfg: Config) -> Config {
     let moved: Vec<(KeyKind, String)> = sessions
         .map(|a| (KeyKind::SessionKey, &a.name, &a.session_key))
         .chain(tokens.map(|a| (KeyKind::Token, &a.name, &a.token)))
+        .chain(cfg.api_accounts().filter(|(_, a)| !a.keychain)
+            .map(|(p, a)| (KeyKind::Api(p), &a.name, &a.token)))
         .filter(|(kind, name, key)| secrets::store(&key_account(*kind, name), key).is_ok())
         .map(|(kind, name, _)| (kind, name.clone()))
         .collect();
@@ -355,6 +561,18 @@ pub fn move_keys_to_store(cfg: Config) -> Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn organization_choice_requires_a_current_membership() {
+        let mut choice = OrgChoice::default();
+        let orgs = vec![("a".into(), "Personal".into()), ("b".into(), "Team".into())];
+        assert!(choice.resolve(orgs.clone()).is_err());
+        assert_eq!(choice.options, orgs);
+        choice.selected = "b".into();
+        assert_eq!(choice.resolve(orgs.clone()).unwrap(), "b");
+        assert!(choice.resolve(orgs[..1].to_vec()).is_err());
+        assert_eq!(OrgChoice::default().resolve(orgs[..1].to_vec()).unwrap(), "a");
+    }
 
     /// Walks an added account through every edit that needs no network. It writes to the
     /// config file and the key store, so it only runs when pointed at a scratch file and a
@@ -387,9 +605,9 @@ mod tests {
 
         // A taken name is refused, as is a key of the other kind — both before any request.
         assert!(apply(EditRequest::Rename { name: "work".into(), kind: RowKind::Token, to: "work".into() }).error);
-        let wrong = EditRequest::ReplaceKey { name: "work".into(), kind: RowKind::Token, key: "sk-ant-sid01-x".into() };
+        let wrong = EditRequest::ReplaceKey { org_id: String::new(), name: "work".into(), kind: RowKind::Token, key: "sk-ant-sid01-x".into() };
         assert!(apply(wrong).error);
-        assert!(apply(EditRequest::Add { name: "work".into(), key: "sk-ant-oat01-other".into() }).error);
+        assert!(apply(EditRequest::Add { org_id: String::new(), name: "work".into(), key: "sk-ant-oat01-other".into() }).error);
         assert_eq!(secrets::read("token:work").as_deref(), Some("sk-ant-oat01-scratch"));
 
         // Hiding and showing a login only touches the list of hidden names.

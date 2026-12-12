@@ -18,7 +18,7 @@ use crate::i18n;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "msg", rename_all = "snake_case")]
 pub enum ToWindow {
-    Rows { language: String, rows: Vec<AccountRow> },
+    Rows { language: String, rows: Vec<AccountRow>, billing: Vec<crate::billing::Link> },
     Result { result: EditResult },
     /// Come to the front; optionally put the cursor in the form that adds an account.
     Focus { add_form: bool },
@@ -58,7 +58,22 @@ fn send(slot: &mut Option<Host>, message: &ToWindow) {
 }
 
 fn rows_message(rows: Vec<AccountRow>) -> ToWindow {
-    ToWindow::Rows { language: i18n::current_language().to_string(), rows }
+    ToWindow::Rows { language: i18n::current_language().to_string(), rows, billing: crate::config::load_config().billing_links }
+}
+
+// Every submitted edit needs a reply, including a malformed one. Never echo
+// the payload or the deserializer error, since either can contain credentials.
+fn decode_edit(line: &str) -> Result<EditRequest, EditResult> {
+    serde_json::from_str(line).map_err(|_| EditResult {
+        error: true,
+        text: if i18n::t().code == "pl" {
+            "Nie udało się odczytać zmian. Otwórz ponownie okno kont."
+        } else {
+            "Could not read the changes. Reopen the accounts window."
+        }.into(),
+        clear_form: false,
+        organizations: Vec::new(),
+    })
 }
 
 fn spawn() -> std::io::Result<Host> {
@@ -71,9 +86,18 @@ fn spawn() -> std::io::Result<Host> {
     let stdout = child.stdout.take().ok_or_else(|| std::io::Error::other("no stdout"))?;
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            let Ok(request) = serde_json::from_str::<EditRequest>(&line) else { continue };
+            let request = match decode_edit(&line) {
+                Ok(request) => request,
+                Err(result) => {
+                    show_result(result);
+                    continue;
+                }
+            };
             if let Some(commands) = COMMANDS.get() {
-                let _ = commands.lock().unwrap_or_else(|p| p.into_inner()).send(Command::Edit(request));
+                if commands.lock().unwrap_or_else(|p| p.into_inner()).send(Command::Edit(request)).is_err() {
+                    close();
+                    break;
+                }
             }
         }
     });
@@ -134,5 +158,21 @@ pub fn close() {
     if let Some(mut open) = host().take() {
         let _ = open.child.kill();
         let _ = open.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_edit_reply_on_invalid_boolean() {
+        let line = r#"{"op":"billing","remove":0,"link":{"kind":"Token","name":"private","identity":"","id":"Claude"}}"#;
+        let error = decode_edit(line).unwrap_err();
+        assert!(error.error && !error.clear_form && !error.text.contains("private"));
+        for value in ["true", "false"] {
+            let edit = decode_edit(&line.replace(":0,", &format!(":{value},"))).unwrap();
+            assert!(matches!(edit, EditRequest::Billing { remove, .. } if remove == (value == "true")));
+        }
     }
 }

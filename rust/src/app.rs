@@ -44,8 +44,9 @@ pub type ViewSink = Box<dyn Fn(View) + Send>;
 #[derive(Default)]
 struct State {
     readings: Vec<Reading>,
-    baselines: HashMap<AccountKey, HashMap<&'static str, WindowState>>,
+    baselines: HashMap<AccountKey, HashMap<String, WindowState>>,
     fast_polled: HashMap<AccountKey, Stamp>,
+    codex_identities: HashMap<String, String>,
     /// The names of the Claude Code logins seen on the last poll.
     claude_code_names: Vec<String>,
     /// The name each token was last shown under, for a poll where its email cannot be
@@ -89,6 +90,8 @@ pub fn forget(kind: RowKind, name: &str) {
         if kind == RowKind::ClaudeCode {
             s.claude_code_names.retain(|n| n != name);
             s.stale.remove(name);
+        } else if kind == RowKind::Codex {
+            s.codex_identities.remove(name);
         } else {
             s.shadowed.remove(name);
         }
@@ -156,17 +159,35 @@ struct ResetNotice {
     body: String,
 }
 
-fn check_reset(state: &mut State, account: &AccountKey, key: &'static str, label: &str, w: Window) -> Option<ResetNotice> {
+fn check_reset(state: &mut State, account: &AccountKey, key: &str, label: &str, w: Window, minutes: i64) -> Option<ResetNotice> {
     let name = &account.1;
     let windows = state.baselines.entry(account.clone()).or_default();
     let prev = windows.get(key).copied();
     let (fired, next) = detect_reset(prev, w.resets_at, w.pct);
-    windows.insert(key, next);
-    let prev = prev.filter(|_| fired)?;
+    windows.insert(key.into(), next);
+    // A one-hour (or shorter) model limit can reset without ever crossing
+    // the usual hour of tolerance for timestamp jitter.
+    let prev = prev.filter(|old| fired || (minutes <= 60 &&
+        (w.resets_at - old.resets_at).num_seconds() >= minutes * 30))?;
     Some(ResetNotice {
         title: fill(t().reset_title, &[name.as_str()]),
         body: fill(t().reset_body, &[label, &pct(prev.utilization), &pct(w.pct), &clock(w.resets_at)]),
     })
+}
+
+/// Keep the baseline through transient failures, but never compare two users
+/// who happened to sign into the same CLI profile.
+fn codex_notices(state: &mut State, row: &Reading, data: &crate::codex::Details) -> Vec<ResetNotice> {
+    let account = row.key();
+    let previous = state.codex_identities.insert(row.name.clone(), data.identity.clone());
+    if previous.as_ref() != Some(&data.identity) {
+        state.baselines.remove(&account);
+        state.fast_polled.remove(&account);
+    }
+    data.limits.iter().filter_map(|limit| {
+        let w = limit.window?;
+        check_reset(state, &account, &limit.key, &limit.label, w, limit.mins)
+    }).collect()
 }
 
 /// Handles Claude Code logins that are gone — signed out, or swapped by /login. Their old
@@ -192,7 +213,9 @@ fn retire(state: &mut State, names: &[String]) {
 
 /// One account to read this poll. Reading them is independent, so they run in parallel.
 enum Job {
-    Login(Login),
+    Login(Login, String),
+    Codex(crate::codex::Profile),
+    Api { provider: crate::provider::Provider, name: String, key: String },
     Session(Account),
     Token { name: String, token: String },
     /// Known to fail before any request goes out: the account's key is not where the
@@ -219,7 +242,19 @@ fn outcome(kind: RowKind, name: &str, usage: Result<UsageResponse, FetchError>) 
 
 fn run_job(job: &Job) -> Outcome {
     match job {
-        Job::Login(login) => outcome(RowKind::ClaudeCode, &login.name, http::fetch_usage_oauth(&login.token)),
+        Job::Api { provider, name, key } => {
+            let result = provider.read(name, key);
+            Outcome {
+                // Surface throttling instead of presenting a cached wallet as fresh.
+                rate_limited: false,
+                reading: result.unwrap_or_else(|e| Reading::failed(provider.kind(), name, e.to_string())),
+                discovered_org: None,
+            }
+        }
+        Job::Codex(profile) => Outcome {
+            reading: crate::codex::read(profile), discovered_org: None, rate_limited: false,
+        },
+        Job::Login(login, org) => outcome(RowKind::ClaudeCode, &login.name, http::fetch_login_usage(&login.token, org)),
         Job::Token { name, token } => outcome(RowKind::Token, name, http::fetch_usage_for_token(token)),
         Job::Failed { kind, name, error } => outcome(*kind, name, Err(FetchError::Other(error.clone()))),
         Job::Session(account) => {
@@ -278,7 +313,32 @@ fn config_jobs(cfg: &Config, shadowed: &HashSet<String>) -> Vec<Job> {
             Err(error) => failed(RowKind::Token, &a.name, error),
         });
     }
+    for (provider, a) in cfg.api_accounts() {
+        jobs.push(match stored_key(a.keychain, KeyKind::Api(provider), &a.name, &a.token) {
+            Ok(key) => Job::Api { provider, name: a.name.clone(), key },
+            Err(error) => failed(provider.kind(), &a.name, error),
+        });
+    }
     jobs
+}
+
+/// Pair by explicit session name only. Never infer that two accounts have the
+/// same wallet from matching email addresses or a common organization.
+pub(crate) fn link_credits(cfg: &Config, readings: &mut [Reading]) {
+    for token in &cfg.oauth_accounts {
+        let source = &token.credits_session;
+        let amounts = if source.is_empty() {
+            None
+        } else {
+            let mut matching = readings.iter().filter(|r| r.kind == RowKind::SessionKey && &r.name == source);
+            let session = matching.next().filter(|_| matching.next().is_none());
+            session.filter(|r| r.err.is_none() && r.last_seen.is_none())
+                .and_then(|r| r.credits.as_ref()).filter(|c| c.has_amounts()).cloned()
+        };
+        for r in readings.iter_mut().filter(|r| r.kind == RowKind::Token && r.name == token.name) {
+            r.credits_session = (!source.is_empty()).then(|| (source.clone(), amounts.clone()));
+        }
+    }
 }
 
 pub fn poll() {
@@ -289,11 +349,24 @@ pub fn poll() {
     // because /login swaps the account behind the same credentials, and the name keys the
     // state: without it a new account would be compared against the previous baseline.
     let tokens = claude_code_tokens();
-    let emails: Vec<String> = tokens.par_iter().map(|token| http::fetch_oauth_label(token)).collect();
+    let (emails, orgs): (Vec<String>, Vec<String>) =
+        tokens.par_iter().map(|token| http::fetch_oauth_profile(token)).unzip();
 
     // An added key for the account a visible login is on shows nothing the login does not.
     let visible_emails: Vec<String> = emails.iter().filter(|e| !e.is_empty() && !hidden.contains(*e)).cloned().collect();
-    let shadowed = shadowed_accounts(&added_accounts(&cfg), &visible_emails);
+    let mut shadowed = shadowed_accounts(&added_accounts(&cfg), &visible_emails);
+    // A linked pair may cover a different workspace even when a Claude Code
+    // login has the same email. Poll each member of the pair exactly once.
+    for token in cfg.oauth_accounts.iter().filter(|t| !t.credits_session.is_empty()) {
+        shadowed.remove(&token.name);
+        shadowed.remove(&token.credits_session);
+    }
+
+    for link in &cfg.billing_links {
+        if matches!(link.kind, RowKind::Token | RowKind::SessionKey) {
+            shadowed.remove(&link.name);
+        }
+    }
 
     let logins = with_state(|state| {
         let logins =
@@ -317,7 +390,11 @@ pub fn poll() {
 
     // Isolated from one another: an expired key on one account must not block the others.
     // The indexed collect keeps the rows in their display order.
-    let jobs: Vec<Job> = logins.into_iter().map(Job::Login).chain(config_jobs(&cfg, &shadowed)).collect();
+    let jobs: Vec<Job> = logins.into_iter().map(|login| {
+        let org = tokens.iter().position(|t| t == &login.token).map(|i| orgs[i].clone()).unwrap_or_default();
+        Job::Login(login, org)
+    }).chain(config_jobs(&cfg, &shadowed))
+        .chain(crate::codex::profiles(&cfg).into_iter().map(Job::Codex)).collect();
     let outcomes: Vec<Outcome> = jobs.par_iter().map(run_job).collect();
 
     // Written one at a time, after the parallel part: two accounts must not race on the file.
@@ -328,7 +405,7 @@ pub fn poll() {
     }
 
     let notices = with_state(|state| {
-        let out: Vec<Reading> = outcomes
+        let mut out: Vec<Reading> = outcomes
             .into_iter()
             .map(|o| {
                 // Rate limited: the last reading is minutes old at most and resets_at has
@@ -340,18 +417,30 @@ pub fn poll() {
                 }
             })
             .collect();
+        link_credits(&cfg, &mut out);
         // A stale account that came back within reach — signed into again, or added by
         // key — is live now, so its snapshot is discarded for good.
-        for r in &out {
+        for r in out.iter().filter(|r| !matches!(r.kind, RowKind::Codex | RowKind::Zai | RowKind::Vast | RowKind::OpenRouter)) {
             state.stale.remove(&r.name);
+        }
+        for old in state.readings.iter().filter(|r| r.kind == RowKind::Codex) {
+            if !out.iter().any(|r| r.kind == RowKind::Codex && r.name == old.name) {
+                state.codex_identities.remove(&old.name);
+                state.baselines.remove(&old.key());
+                state.fast_polled.remove(&old.key());
+            }
         }
         let mut notices = Vec::new();
         for r in out.iter().filter(|r| r.err.is_none()) {
+            if let Some(data) = &r.codex {
+                notices.extend(codex_notices(state, r, data));
+                continue;
+            }
             if let Some(w) = r.five_hour {
-                notices.extend(check_reset(state, &r.key(), "five_hour", t().five_hour_window, w));
+                notices.extend(check_reset(state, &r.key(), "five_hour", t().five_hour_window, w, 300));
             }
             if let Some(w) = r.seven_day {
-                notices.extend(check_reset(state, &r.key(), "seven_day", t().seven_day_window, w));
+                notices.extend(check_reset(state, &r.key(), "seven_day", t().seven_day_window, w, 10080));
             }
         }
         state.readings = merge_stale(out, &state.stale);
@@ -372,7 +461,12 @@ fn reset_is_due() -> bool {
     with_state(|state| {
         let now = Utc::now();
         for r in &state.readings {
-            let Some(headline) = r.headline() else { continue };
+            let due = match &r.codex {
+                Some(data) => data.limits.iter().filter_map(|l| l.window)
+                    .filter(|w| w.resets_at <= now).max_by_key(|w| w.resets_at),
+                None => r.headline(),
+            };
+            let Some(headline) = due else { continue };
             if r.err.is_some() || r.last_seen.is_some() || headline.resets_at > now {
                 continue;
             }
@@ -386,12 +480,52 @@ fn reset_is_due() -> bool {
     })
 }
 
+// Keep credentials and their billing links independent in storage and polling.
+// Fold only the presentation, including the menu-bar selector.
+#[cfg(target_os = "macos")]
+fn combine_logins(readings: &mut Vec<Reading>, cfg: &Config, logins: &[String]) -> HashMap<AccountKey, String> {
+    let mut folded = HashMap::new();
+    for extra in readings.clone() {
+        let Some(name) = accounts::local_login(cfg, logins, extra.kind, &extra.name) else { continue };
+        let Some(login) = readings.iter_mut().find(|r| r.kind == RowKind::ClaudeCode &&
+            r.name == name && r.last_seen.is_none()) else { continue };
+        if extra.last_seen.is_some() { continue; }
+        folded.insert(extra.key(), name.to_owned());
+        if login.err.is_some() && extra.err.is_none() {
+            *login = Reading { name: name.to_owned(), kind: RowKind::ClaudeCode, ..extra };
+        } else if extra.credits_session.is_some() {
+            login.credits_session = extra.credits_session;
+        }
+    }
+    readings.retain(|r| !folded.contains_key(&r.key()));
+    folded
+}
+
 pub fn render() -> View {
     let (readings, logins, polled) =
         with_state(|s| (s.readings.clone(), s.claude_code_names.clone(), s.polled));
     let cfg = config::load_config();
     let choice_kind = RowKind::from_config_value(&cfg.menu_bar_account_kind);
-    view::render(&readings, &logins, polled, &cfg.menu_bar_account, choice_kind)
+    #[cfg(not(target_os = "macos"))]
+    return view::render(&readings, &logins, polled, &cfg.menu_bar_account, choice_kind);
+    #[cfg(target_os = "macos")]
+    {
+        let mut visible = readings.clone();
+        let folded = combine_logins(&mut visible, &cfg, &logins);
+        let selected = choice_kind.and_then(|kind| folded.get(&(kind, cfg.menu_bar_account.clone())));
+        let (choice, kind) = selected.map(|s| (s, Some(RowKind::ClaudeCode)))
+            .unwrap_or((&cfg.menu_bar_account, choice_kind));
+        let mut view = view::render(&visible, &logins, polled, choice, kind);
+        for (r, card) in visible.iter().zip(&mut view.cards) {
+            let ids: Vec<_> = cfg.billing_links.iter().filter(|link| {
+                link.matches(r) || (r.kind == RowKind::ClaudeCode && r.last_seen.is_none()
+                    && folded.get(&(link.kind, link.name.clone())) == Some(&r.name)
+                    && readings.iter().any(|original| link.matches(original)))
+            }).map(|link| &link.id).collect();
+            card["billing"] = serde_json::json!(ids);
+        }
+        view
+    }
 }
 
 fn report(what: &str, result: std::io::Result<()>) {
@@ -446,9 +580,50 @@ pub fn run_worker(commands: Receiver<Command>, show: ViewSink) {
             }
             Ok(Command::ShowAccounts { add_form }) => window_host::open(add_form, accounts::rows()),
             Ok(Command::Edit(request)) => {
+                #[cfg(target_os = "macos")]
+                let prior = match &request {
+                    accounts::EditRequest::Billing { remove: true, .. } | accounts::EditRequest::Remove { .. }
+                    | accounts::EditRequest::RemoveCodex { .. } | accounts::EditRequest::ReplaceKey { .. } =>
+                        config::load_config().billing_links,
+                    _ => Vec::new(),
+                };
+                #[cfg(target_os = "macos")]
+                let connect = match &request {
+                    accounts::EditRequest::Billing { link, remove: false } => Some(link.id.clone()),
+                    _ => None,
+                };
+                #[cfg(target_os = "macos")]
+                let cached_billing = match &request {
+                    accounts::EditRequest::Billing { link, remove } => {
+                        matches!(link.kind, RowKind::ClaudeCode | RowKind::Codex)
+                            || (!*remove && !shadowed().contains(&link.name))
+                    }
+                    _ => false,
+                };
                 let result = accounts::apply(request);
+                let changed = !result.error && result.organizations.is_empty();
                 window_host::show_result(result);
-                poll_and_refresh(&show);
+                if changed {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let after = std::fs::read_to_string(config::config_path()).ok()
+                            .and_then(|raw| serde_json::from_str::<Config>(raw.trim_start_matches('\u{feff}')).ok())
+                            .map(|cfg| cfg.billing_links).unwrap_or_else(|| prior.clone());
+                        for old in prior.iter().filter(|l| l.id.len() == 36 && !after.iter().any(|a| a.id == l.id)) {
+                            crate::panel::billing_action(&old.id, true);
+                        }
+                        if cached_billing || connect.is_some() {
+                            refresh(&show);
+                        }
+                        if let Some(key) = connect {
+                            crate::panel::billing_action(&key, false);
+                        }
+                        if cached_billing {
+                            continue;
+                        }
+                    }
+                    poll_and_refresh(&show);
+                }
             }
             Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => {
@@ -466,5 +641,59 @@ pub fn run_worker(commands: Receiver<Command>, show: ViewSink) {
                 }
             }
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn check_login_cards() {
+    let cfg = config::parse_config(r#"{"oauth_accounts":[{"name":"work","email":"USER@example.com"}]}"#);
+    let name = "user@example.com".to_owned();
+    let mut readings = vec![
+        Reading { kind: RowKind::ClaudeCode, name: name.clone(), ..Default::default() },
+        Reading { kind: RowKind::Token, name: "work".into(), credits_session: Some(("web".into(), None)), ..Default::default() },
+        Reading { kind: RowKind::Codex, name: name.clone(), ..Default::default() },
+        Reading { kind: RowKind::SessionKey, name: "other@example.com".into(), ..Default::default() },
+    ];
+    let folded = combine_logins(&mut readings, &cfg, std::slice::from_ref(&name));
+    assert_eq!(folded.len(), 1);
+    assert_eq!(folded[&(RowKind::Token, "work".into())], name);
+    assert_eq!(readings.len(), 3);
+    assert!(readings[0].credits_session.is_some());
+    assert!(crate::panel::card(&readings[0], &name)["signedIn"] == true);
+    assert!(accounts::local_login(&cfg, &[], RowKind::Token, "work").is_none());
+}
+
+#[cfg(test)]
+mod codex_tests {
+    use super::*;
+    #[test]
+    fn hourly_model_reset() {
+        let mut state = State::default();
+        let key = (RowKind::Codex, "Codex".into());
+        let mut check = |seconds| {
+            let w = Window { pct: 1.0, resets_at: Stamp::from_timestamp(seconds, 0).unwrap() };
+            check_reset(&mut state, &key, "spark/60", "Spark 1h", w, 60)
+        };
+        assert!(check(1900000000).is_none());
+        assert!(check(1900000001).is_none());
+        assert!(check(1900003600).is_some());
+    }
+
+    #[test]
+    fn resets_are_per_bucket_and_per_login() {
+        let mut state = State::default();
+        let mut notices = |account: &str, reset: i64| {
+            let payload = serde_json::json!({
+                "accountId":account,
+                "rateLimits":{"primary":{"usedPercent":5,"resetsAt":reset}},
+                "rateLimitsByLimitId":{"spark":{"primary":{"usedPercent":55,"resetsAt":1900010000}}}
+            });
+            let row = crate::codex::parse("Codex", &serde_json::Value::Null, &payload).unwrap();
+            codex_notices(&mut state, &row, row.codex.as_ref().unwrap())
+        };
+        assert!(notices("first", 1900000000).is_empty());
+        assert_eq!(notices("first", 1900018000).len(), 1);
+        assert!(notices("first", 1900018000).is_empty());
+        assert!(notices("second", 1900036000).is_empty());
     }
 }
