@@ -3,7 +3,7 @@
 use chrono::{Datelike, Local, Utc};
 
 use crate::i18n::{fill, t};
-use crate::model::{Stamp, Window};
+use crate::model::{Credits, Money, Stamp, Window};
 
 /// Renders a duration as "2h 14m" / "3d 4h" / "now".
 pub fn remaining(seconds: i64) -> String {
@@ -84,4 +84,53 @@ pub fn model_line(percent: f64, label: &str) -> String {
 
 pub fn reset_line(count: i64, kind: &str) -> String {
     fill(t().reset_line, &[&count.to_string(), kind])
+}
+
+/// An amount in the active language: "€12.34" or "12,34 €". A currency without a symbol of
+/// its own follows the number by its code.
+pub fn money(m: &Money) -> String {
+    let scale = 10i64.pow(m.exponent);
+    let sign = if m.minor < 0 { "-" } else { "" };
+    let (whole, fraction) = (m.minor.abs() / scale, m.minor.abs() % scale);
+    let number = if m.exponent == 0 {
+        format!("{sign}{whole}")
+    } else {
+        format!("{sign}{whole}{}{fraction:0width$}", t().decimal_separator, width = m.exponent as usize)
+    };
+    let symbol = match m.currency.as_str() {
+        "EUR" => "€",
+        "USD" => "$",
+        "GBP" => "£",
+        "PLN" => "zł",
+        other => other,
+    };
+    match (symbol, t().currency_after || symbol.chars().count() > 1) {
+        ("", _) => number,
+        (symbol, true) => format!("{number} {symbol}"),
+        (symbol, false) => format!("{symbol}{number}"),
+    }
+}
+
+/// The credits line: what is left, what was spent of the monthly cap, or why they cannot be
+/// spent. None when there is nothing to say.
+pub fn credits_line(c: &Credits) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(balance) = &c.balance {
+        parts.push(fill(t().credits_left, &[&money(balance)]));
+    }
+    if c.enabled {
+        match (&c.spent, &c.limit) {
+            (Some(spent), Some(limit)) => parts.push(fill(t().credits_spent, &[&money(spent), &money(limit)])),
+            _ if c.balance.is_none() => parts.push(t().credits_on.to_string()),
+            _ => {}
+        }
+    } else {
+        let why = match c.disabled_reason.as_str() {
+            "out_of_credits" => t().credits_out,
+            "org_level_disabled" => t().credits_org_off,
+            _ => t().credits_off,
+        };
+        parts.push(why.to_string());
+    }
+    (!parts.is_empty()).then(|| fill(t().credits_line, &[&parts.join(" · ")]))
 }

@@ -69,6 +69,7 @@ pub fn run() {
     configs_and_credentials();
     payloads();
     crate::selfcheck_headers::header_readings();
+    crate::selfcheck_headers::credits();
     menu_bar_choice();
     limit_resets();
     gauges_and_snapshots();

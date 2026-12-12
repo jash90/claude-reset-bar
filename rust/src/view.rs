@@ -1,7 +1,7 @@
 //! What the tray shows, worked out from the readings on hand. Tray backends draw a `View`
 //! and hold no logic of their own.
 
-use crate::format::{model_line, pct, remaining_until, reset_line, time_of_day, window_line};
+use crate::format::{credits_line, model_line, pct, remaining_until, reset_line, time_of_day, window_line};
 use crate::i18n::{self, fill, t, LANGUAGES};
 use crate::model::{menu_bar_reading, Reading, RowKind, MOST_USED_CHOICE};
 
@@ -79,6 +79,7 @@ fn account_lines(r: &Reading, readings: &[Reading], lines: &mut Vec<String>) {
     lines.push(window_line(t().seven_day_line, "7d", r.seven_day.as_ref()));
     lines.extend(r.models.iter().map(|m| model_line(m.pct, &m.label)));
     lines.extend(r.resets.iter().map(|c| reset_line(c.count, &c.kind)));
+    lines.extend(r.credits.as_ref().and_then(credits_line));
 }
 
 /// The rows for the readings on hand, one menu item per line. The accounts Claude Code is

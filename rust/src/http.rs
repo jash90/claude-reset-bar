@@ -13,7 +13,7 @@ use ureq::Agent;
 
 use crate::config::Account;
 use crate::i18n::{fill, t};
-use crate::model::{lenient, UsageLimit, UsageResponse, UsageWindow};
+use crate::model::{lenient, Credits, Money, UsageLimit, UsageResponse, UsageWindow};
 
 /// A failed request. An HTTP failure keeps its code, so a caller can tell a refused token
 /// (403) or a rate limit (429) from the rest.
@@ -118,7 +118,16 @@ fn anthropic_headers(bearer: &str) -> [(&'static str, &str); 4] {
 pub fn fetch_usage_oauth(token: &str) -> Result<UsageResponse, FetchError> {
     // cedar_ember=1 asks for the limit resets on top of the usual reading.
     let url = format!("{ANTHROPIC_API}/api/oauth/usage?cedar_ember=1");
-    get_json(&url, &anthropic_headers(&format!("Bearer {token}")))
+    get_json(&url, &anthropic_headers(&format!("Bearer {token}"))).inspect(note_unread_balance)
+}
+
+/// A credit balance has only been seen as null so far; one with money in it is read in the
+/// shape of the other amounts. Should it come in another, it is kept for a look.
+fn note_unread_balance(usage: &UsageResponse) {
+    let balance = usage.spend.as_ref().and_then(|s| s.get("balance")).filter(|b| !b.is_null());
+    if let Some(balance) = balance.filter(|b| Money::from_value(Some(b)).is_none()) {
+        record_unexpected(&balance.to_string());
+    }
 }
 
 // A token from `claude setup-token` carries only the user:inference scope. The usage
@@ -163,8 +172,12 @@ pub fn usage_from_headers(headers: &HashMap<String, String>, scoped_label: &str)
             .map(|at| at.to_rfc3339());
         Some(UsageWindow { utilization: Some(fraction * 100.0), resets_at })
     };
-    let mut usage =
-        UsageResponse { five_hour: window("5h"), seven_day: window("7d"), ..Default::default() };
+    let mut usage = UsageResponse {
+        five_hour: window("5h"),
+        seven_day: window("7d"),
+        header_credits: credits_from_headers(headers),
+        ..Default::default()
+    };
     if usage.five_hour.is_none() && usage.seven_day.is_none() {
         return None;
     }
@@ -184,6 +197,19 @@ pub fn usage_from_headers(headers: &HashMap<String, String>, scoped_label: &str)
             vec![UsageLimit::scoped(scoped_label, scoped.utilization.unwrap_or(0.0), scoped.resets_at)];
     }
     Some(usage)
+}
+
+/// Whether the account's usage credits can be spent, as the inference headers say
+/// ("-overage-status": allowed / allowed_warning / rejected, and "-overage-disabled-reason").
+/// The amounts never come in headers.
+fn credits_from_headers(headers: &HashMap<String, String>) -> Option<Credits> {
+    let status = headers.get(&format!("{LIMIT_HEADER_PREFIX}overage-status"))?.trim();
+    let reason = headers.get(&format!("{LIMIT_HEADER_PREFIX}overage-disabled-reason"));
+    Some(Credits {
+        enabled: status.starts_with("allowed"),
+        disabled_reason: reason.map(|r| r.trim().to_string()).unwrap_or_default(),
+        ..Default::default()
+    })
 }
 
 /// Tokens an endpoint or a model turned away, and until when to leave it alone for them.
@@ -343,7 +369,7 @@ fn get_claude_ai<T: DeserializeOwned>(path: &str, session_key: &str) -> Result<T
 }
 
 pub fn fetch_usage_session(account: &Account) -> Result<UsageResponse, FetchError> {
-    get_claude_ai(&format!("organizations/{}/usage", account.org_id), &account.session_key)
+    get_claude_ai(&format!("organizations/{}/usage", account.org_id), &account.session_key).inspect(note_unread_balance)
 }
 
 /// Finds the account's organization UUID with nothing but the session key. Every claude.ai

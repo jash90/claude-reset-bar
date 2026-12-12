@@ -19,6 +19,8 @@ A third kind of row shows up when your plan caps a single model separately — `
 
 Under those, an account read through a Claude Code login lists the limit resets it still holds, one line per kind: `1 x full reset`, `2 x fable reset`. A full reset clears the weekly limit; one named after a model clears that model's weekly cap. Spent and expired resets are not shown, and an account added with a `setup-token` token shows none, because the usage endpoint that lists them refuses such a token.
 
+The last line of an account covers its usage credits, the money that pays for usage past the plan's limits: `credits  €12.34 left · €3.10 of €40.00 spent this month`. A Claude Code login reads the amounts from the usage endpoint. The balance shows only while there is one. An account added with a `setup-token` token learns only the state from the response headers (`on`, `none left`, `turned off for the organization`, `off`), because no endpoint it can reach reports an amount. The line is absent when the API says nothing about credits.
+
 Each window carries a fill gauge alongside the number, so you can judge how much is left without reading digits, and compare accounts at a glance. Any usage at all lights the first cell, so "barely used" never looks like "untouched".
 
 ## Install

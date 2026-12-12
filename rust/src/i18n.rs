@@ -28,6 +28,21 @@ pub struct Strings {
     pub reset_line: &'static str,
     /// The API reported nothing for the window. Takes: tag, gauge, dash.
     pub idle_line: &'static str,
+    /// The account's usage credits. Takes what is known about them, joined by " · ".
+    pub credits_line: &'static str,
+    /// Takes the amount left.
+    pub credits_left: &'static str,
+    /// Takes: spent this month, the monthly cap.
+    pub credits_spent: &'static str,
+    /// Credits can be spent, but the amounts are not known.
+    pub credits_on: &'static str,
+    pub credits_out: &'static str,
+    pub credits_org_off: &'static str,
+    pub credits_off: &'static str,
+    /// How amounts are written: the decimal separator, and whether the currency follows the
+    /// number.
+    pub decimal_separator: &'static str,
+    pub currency_after: bool,
 
     pub five_hour_window: &'static str,
     pub seven_day_window: &'static str,
@@ -150,6 +165,15 @@ pub static LANGUAGES: [Strings; 2] = [
         model_line: "   7d  {}  {}  {} only",
         reset_line: "   {} x {} reset",
         idle_line: "   {}  {}  {}  no active window",
+        credits_line: "   credits  {}",
+        credits_left: "{} left",
+        credits_spent: "{} of {} spent this month",
+        credits_on: "on",
+        credits_out: "none left",
+        credits_org_off: "turned off for the organization",
+        credits_off: "off",
+        decimal_separator: ".",
+        currency_after: false,
         five_hour_window: "5-hour window",
         seven_day_window: "7-day window",
         reset_title: "{}: limit reset",
@@ -226,6 +250,15 @@ pub static LANGUAGES: [Strings; 2] = [
         model_line: "   7d  {}  {}  tylko {}",
         reset_line: "   {} x {} reset",
         idle_line: "   {}  {}  {}  brak aktywnego okna",
+        credits_line: "   kredyty  {}",
+        credits_left: "zostało {}",
+        credits_spent: "wydano {} z {} w tym miesiącu",
+        credits_on: "włączone",
+        credits_out: "brak środków",
+        credits_org_off: "wyłączone w organizacji",
+        credits_off: "wyłączone",
+        decimal_separator: ",",
+        currency_after: true,
         five_hour_window: "okno 5-godzinne",
         seven_day_window: "okno 7-dniowe",
         reset_title: "{}: limit zresetowany",

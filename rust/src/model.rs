@@ -110,6 +110,65 @@ pub struct UsageResponse {
     // lines, not the account's whole reading.
     #[serde(default)]
     pub cedar_ember: Option<Value>,
+    // The account's usage credits: the money it can spend once the plan's limits run out.
+    // Kept raw for the same reason as cedar_ember.
+    #[serde(default)]
+    pub spend: Option<Value>,
+    // The same credits as the inference headers report them, for a token the usage
+    // endpoint refuses: whether they can be spent, never how much there is.
+    #[serde(skip)]
+    pub header_credits: Option<Credits>,
+}
+
+/// An amount of money as the API sends it: in minor units, with the number of decimals.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Money {
+    pub minor: i64,
+    pub currency: String,
+    pub exponent: u32,
+}
+
+impl Money {
+    /// Reads `{"amount_minor":1234,"currency":"EUR","exponent":2}`, also when it sits one
+    /// level down under "money" as the cap does.
+    pub fn from_value(v: Option<&Value>) -> Option<Money> {
+        let v = v?;
+        let v = v.get("money").filter(|m| m.is_object()).unwrap_or(v);
+        Some(Money {
+            minor: v.get("amount_minor")?.as_i64()?,
+            currency: v.get("currency").and_then(Value::as_str).unwrap_or_default().to_string(),
+            exponent: v.get("exponent").and_then(Value::as_u64).unwrap_or(2).min(6) as u32,
+        })
+    }
+}
+
+/// An account's usage credits.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Credits {
+    /// Whether usage past the plan's limits is paid from the credits right now.
+    pub enabled: bool,
+    /// Why not, in the API's words ("out_of_credits", "org_level_disabled", ...).
+    pub disabled_reason: String,
+    /// What is left to spend. Only the usage endpoint reports it, and only while there is any.
+    pub balance: Option<Money>,
+    /// Spent this month, and the monthly cap.
+    pub spent: Option<Money>,
+    pub limit: Option<Money>,
+}
+
+/// Reads the usage endpoint's "spend" block. None when it is missing or says nothing.
+pub fn credits_from_spend(block: Option<&Value>) -> Option<Credits> {
+    let b = block.filter(|b| b.is_object())?;
+    let credits = Credits {
+        enabled: b.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+        disabled_reason: b.get("disabled_reason").and_then(Value::as_str).unwrap_or_default().to_string(),
+        balance: Money::from_value(b.get("balance")),
+        spent: Money::from_value(b.get("used")),
+        limit: Money::from_value(b.get("limit")).or_else(|| Money::from_value(b.get("cap"))),
+    };
+    let says_something =
+        credits.enabled || !credits.disabled_reason.is_empty() || credits.balance.is_some() || credits.spent.is_some();
+    says_something.then_some(credits)
 }
 
 /// How many resets of one kind an account still holds. `kind` is "full", "session", or a
@@ -244,6 +303,7 @@ pub struct Reading {
     pub seven_day: Option<Window>,
     pub models: Vec<ModelWindow>,
     pub resets: Vec<ResetCount>,
+    pub credits: Option<Credits>,
     pub active: bool,
     pub err: Option<String>,
     // None for a live account. Set when the account can no longer be polled — Claude Code
@@ -319,6 +379,7 @@ pub fn to_reading_at(kind: RowKind, name: &str, usage: Result<UsageResponse, Str
         return Reading::failed(kind, name, t().shape_error);
     }
     r.resets = reset_counts(u.cedar_ember.as_ref(), now);
+    r.credits = credits_from_spend(u.spend.as_ref()).or(u.header_credits);
     // Per-model weekly caps arrive two ways depending on the account. The dedicated fields
     // are the older shape and now usually null; the scoped entries in limits[] are the
     // current one, and reading them means new model tiers appear without a code change.

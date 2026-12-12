@@ -5,9 +5,11 @@ use std::collections::HashMap;
 
 use chrono::{TimeZone, Utc};
 
+use crate::format::{credits_line, money};
 use crate::http::{api_error_message, model_is_refused, usage_from_headers, FetchError};
-use crate::i18n::{fill, t, LANGUAGES};
-use crate::model::{to_reading, RowKind};
+use crate::i18n::{fill, set_language, t, LANGUAGES};
+use crate::model::{to_reading, Money, Reading, RowKind, UsageResponse};
+use crate::view::reading_lines;
 use crate::secrets::{key_account, KeyKind};
 use crate::selfcheck::{check, headers};
 
@@ -106,6 +108,91 @@ pub fn header_readings() {
                     .iter()
                     .all(|m| !m.is_empty()),
             "the accounts window has its strings in every language",
+        );
+    }
+}
+
+fn read_payload(raw: &str) -> Reading {
+    to_reading(RowKind::ClaudeCode, "acc", serde_json::from_str::<UsageResponse>(raw).map_err(|e| e.to_string()))
+}
+
+/// Usage credits: read with their amounts from the usage endpoint's "spend" block, and as a
+/// state alone from the inference headers.
+pub fn credits() {
+    set_language("en");
+    // The block as a real response carried it, for an account whose credits ran out.
+    let ran_out = read_payload(
+        r#"{"seven_day":{"utilization":57,"resets_at":"2026-12-05T23:00:00+00:00"},
+          "spend":{"used":{"amount_minor":0,"currency":"EUR","exponent":2},
+                   "limit":{"amount_minor":4000,"currency":"EUR","exponent":2},
+                   "percent":0,"severity":"normal","enabled":false,"disabled_reason":"out_of_credits",
+                   "cap":{"money":{"amount_minor":4000,"currency":"EUR","exponent":2},"credits":null},
+                   "balance":null,"auto_reload":null}}"#,
+    );
+    check(ran_out.err.is_none(), "a payload with a spend block decodes");
+    let credits = ran_out.credits.clone().unwrap_or_default();
+    check(!credits.enabled && credits.balance.is_none(), "credits that ran out are off, with no balance");
+    check(credits.limit == Some(Money { minor: 4000, currency: "EUR".into(), exponent: 2 }), "the monthly cap is read");
+    check(credits_line(&credits).as_deref() == Some("   credits  none left"), "credits that ran out say so");
+    check(reading_lines(&[ran_out]).iter().any(|l| l.contains("credits  none left")), "the menu shows the credits");
+
+    // No account has shown a balance yet, so this one is assumed to come in the shape of the
+    // other amounts.
+    let live = read_payload(
+        r#"{"seven_day":{"utilization":5,"resets_at":"2026-12-05T23:00:00+00:00"},
+          "spend":{"used":{"amount_minor":310,"currency":"EUR","exponent":2},
+                   "limit":{"amount_minor":4000,"currency":"EUR","exponent":2},
+                   "enabled":true,"disabled_reason":null,
+                   "balance":{"amount_minor":1234,"currency":"EUR","exponent":2}}}"#,
+    );
+    let live = live.credits.unwrap_or_default();
+    check(
+        credits_line(&live).as_deref() == Some("   credits  €12.34 left · €3.10 of €40.00 spent this month"),
+        "the balance and the month's spend are shown",
+    );
+    set_language("pl");
+    check(
+        credits_line(&live).as_deref() == Some("   kredyty  zostało 12,34 € · wydano 3,10 € z 40,00 € w tym miesiącu"),
+        "amounts are written the Polish way",
+    );
+    set_language("en");
+    check(
+        money(&Money { minor: 1205, currency: "CHF".into(), exponent: 2 }) == "12.05 CHF"
+            && money(&Money { minor: 7, currency: "USD".into(), exponent: 0 }) == "$7",
+        "a currency without a symbol follows the number by its code",
+    );
+    let week = r#""seven_day":{"utilization":5,"resets_at":"2026-12-05T23:00:00+00:00"}"#;
+    check(read_payload(&format!("{{{week}}}")).credits.is_none(), "no spend block, no credits line");
+    let odd = read_payload(&format!(r#"{{{week},"spend":"soon"}}"#));
+    check(odd.err.is_none() && odd.credits.is_none(), "an unreadable spend block does not cost the reading");
+
+    // Headers a real response to a setup-token token carried: a state, never an amount.
+    let probed = |status: &str, reason: &str| {
+        let h = headers(&[
+            ("anthropic-ratelimit-unified-7d-utilization", "0.56"),
+            ("anthropic-ratelimit-unified-7d-reset", "1796511600"),
+            ("anthropic-ratelimit-unified-overage-status", status),
+            ("anthropic-ratelimit-unified-overage-disabled-reason", reason),
+        ]);
+        let reading = to_reading(RowKind::Token, "acc", usage_from_headers(&h, "").ok_or_else(String::new));
+        reading.credits.as_ref().and_then(credits_line).unwrap_or_default()
+    };
+    check(probed("rejected", "out_of_credits") == "   credits  none left", "headers: out of credits");
+    check(
+        probed("rejected", "org_level_disabled") == "   credits  turned off for the organization",
+        "headers: turned off for the organization",
+    );
+    check(probed("rejected", "something_new") == "   credits  off", "headers: an unknown reason reads as off");
+    check(probed("allowed", "") == "   credits  on", "headers: on, amount unknown");
+    let bare = headers(&[("anthropic-ratelimit-unified-7d-utilization", "0.5")]);
+    check(usage_from_headers(&bare, "").is_some_and(|u| u.header_credits.is_none()), "no overage header, no credits");
+    for s in LANGUAGES.iter() {
+        let words = [s.credits_on, s.credits_out, s.credits_org_off, s.credits_off, s.decimal_separator];
+        check(
+            [s.credits_line, s.credits_left].iter().all(|m| m.matches("{}").count() == 1)
+                && s.credits_spent.matches("{}").count() == 2
+                && words.iter().all(|m| !m.is_empty()),
+            "the credits strings exist in every language",
         );
     }
 }
